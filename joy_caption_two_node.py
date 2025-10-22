@@ -339,7 +339,10 @@ class Joy_caption_two:
         # This results in Batch x Image Tokens x Features
         with torch.amp.autocast_mode.autocast('cuda', enabled=True):
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
-            embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
+            if vision_outputs.hidden_states is not None:
+                embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
+            else:
+                embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs)
 
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
@@ -502,7 +505,10 @@ class Joy_caption_two_advanced:
         # This results in Batch x Image Tokens x Features
         with torch.amp.autocast_mode.autocast('cuda', enabled=True):
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
-            embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
+            if vision_outputs.hidden_states is not None:
+                embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
+            else:
+                embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs)
 
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
