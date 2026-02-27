@@ -5,6 +5,12 @@ import numpy as np
 from torch import nn
 from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizer, PreTrainedTokenizerFast, \
     AutoModelForCausalLM
+
+try:
+    from peft import PeftModel
+    HAS_PEFT = True
+except ImportError:
+    HAS_PEFT = False
 from pathlib import Path
 import torch
 import torch.amp.autocast_mode
@@ -29,6 +35,114 @@ BASE_MODEL_PATH = Path(folder_paths.models_dir, "Joy_caption_two")
 
 def tensor2pil(t_image: torch.Tensor)  -> Image:
     return Image.fromarray(np.clip(255.0 * t_image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+
+def get_model_embed_tokens(model):
+    """安全地获取模型的 embed_tokens 属性，支持 PeftModel 包装的模型。
+
+    对于原始模型：model.model.embed_tokens
+    对于 PeftModel 包装：model.base_model.model.embed_tokens
+    """
+    # 尝试直接访问 model.model.embed_tokens（原始模型路径）
+    if hasattr(model, 'model') and hasattr(model.model, 'embed_tokens'):
+        return model.model.embed_tokens
+
+    # 如果是 PeftModel，尝试通过 base_model 访问
+    if hasattr(model, 'base_model'):
+        base = model.base_model
+        # 尝试 base_model.model.embed_tokens
+        if hasattr(base, 'model') and hasattr(base.model, 'embed_tokens'):
+            return base.model.embed_tokens
+        # 尝试 base_model.model.model.embed_tokens（某些 PEFT 版本）
+        if hasattr(base, 'model') and hasattr(base.model, 'model'):
+            if hasattr(base.model.model, 'embed_tokens'):
+                return base.model.model.embed_tokens
+
+    raise AttributeError(
+        f"无法找到 embed_tokens 属性。模型类型: {type(model)}。"
+        f"可用属性: {[a for a in dir(model) if not a.startswith('_')][:30]}"
+    )
+
+class VisionModelWrapper(nn.Module):
+    """Wrapper for SiglipVisionTransformer to fix device setter issue.
+    HuggingFace's SiglipVisionTransformer has a device property without a setter,
+    but ComfyUI's ModelPatcher tries to set it. This wrapper provides a setter.
+    """
+    def __init__(self, vision_model):
+        # Store reference to the wrapped model FIRST, before any nn.Module initialization
+        object.__setattr__(self, '_wrapped_model_ref', vision_model)
+        # Then call parent __init__
+        super().__init__()
+        # Register as a submodule directly in _modules to avoid add_module's hasattr check
+        # This is needed for ModelPatcher to find the parameters
+        object.__getattribute__(self, '_modules')['_wrapped_model'] = vision_model
+        # Force the model config to output hidden states
+        if hasattr(vision_model, 'config'):
+            vision_model.config.output_hidden_states = True
+
+    def forward(self, pixel_values, output_hidden_states=True, **kwargs):
+        # Always force output_hidden_states to True
+        kwargs['output_hidden_states'] = True
+        # Also force it in config if available
+        if hasattr(self._wrapped_model_ref, 'config'):
+            self._wrapped_model_ref.config.output_hidden_states = True
+
+        # Call the wrapped model
+        result = self._wrapped_model_ref(pixel_values=pixel_values, **kwargs)
+
+        # Check result
+        if not hasattr(result, 'hidden_states'):
+            raise ValueError(
+                f"Model output has no 'hidden_states' attribute! "
+                f"Result type: {type(result)}. "
+                f"Result keys: {result.keys() if hasattr(result, 'keys') else 'N/A'}. "
+                f"Available attrs: {[a for a in dir(result) if not a.startswith('_')][:20]}"
+            )
+
+        # If hidden_states is None, use last_hidden_state as fallback
+        if result.hidden_states is None:
+            if hasattr(result, 'last_hidden_state'):
+                # Create a tuple with just the last_hidden_state
+                # This matches the expected format where hidden_states is a tuple of tensors
+                result.hidden_states = (result.last_hidden_state,)
+            else:
+                raise ValueError(
+                    f"Model output hidden_states is None! "
+                    f"Result type: {type(result)}. "
+                    f"No last_hidden_state available either!"
+                )
+
+        return result
+
+    @property
+    def device(self):
+        # Get device from the wrapped model
+        # Try to get from parameters, otherwise use default
+        try:
+            return next(self.parameters()).device
+        except StopIteration:
+            return torch.device('cpu')
+
+    @device.setter
+    def device(self, new_device):
+        # Move the wrapped model to the new device
+        self._wrapped_model_ref.to(new_device)
+
+    def __getattr__(self, name):
+        # Handle special case: _wrapped_model is the registered submodule name
+        # Return the wrapped model reference for compatibility
+        if name == '_wrapped_model':
+            return self.__dict__['_wrapped_model_ref']
+
+        # Delegate other attribute access to the wrapped model
+        wrapped = self.__dict__['_wrapped_model_ref']
+        try:
+            return getattr(wrapped, name)
+        except AttributeError as e:
+            # Simplified error message to avoid triggering __getattr__ again
+            raise AttributeError(
+                f"'{type(self).__name__}' has no attribute '{name}'"
+            ) from e
+
 
 class JoyClipVisionModel:
     def __init__(self, load_device, offload_device):
@@ -57,15 +171,31 @@ class JoyClipVisionModel:
 
         clip_model.eval()
         clip_model.requires_grad_(False)
-        self.model = clip_model
+
+        # Wrap the vision model to fix device setter issue
+        self.model = VisionModelWrapper(clip_model)
 
         self.patcher = ModelPatcher(self.model, load_device=self.load_device, offload_device=self.offload_device)
 
     def encode_image(self, pixel_values):
-        #print(f"{id(self)}之前 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
         load_models_gpu([self.patcher], force_full_load=True, force_patch_weights=True)
-        #print(f"之后 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
         vision_outputs = self.model(pixel_values=pixel_values, output_hidden_states=True)
+
+        # Validate output with detailed error message
+        if not hasattr(vision_outputs, 'hidden_states'):
+            raise ValueError(
+                f"Vision model output has no 'hidden_states' attribute! "
+                f"Output type: {type(vision_outputs)}. "
+                f"Available attrs: {[a for a in dir(vision_outputs) if not a.startswith('_')][:20]}"
+            )
+
+        if vision_outputs.hidden_states is None:
+            raise ValueError(
+                f"Vision model output hidden_states is None! "
+                f"Output type: {type(vision_outputs)}. "
+                f"This means output_hidden_states=True was not respected by the model."
+            )
+
         return vision_outputs
 
 
@@ -87,7 +217,19 @@ class ImageAdapter(nn.Module):
         self.other_tokens = nn.Embedding(3, output_features)
         self.other_tokens.weight.data.normal_(mean=0.0, std=0.02)   # Matches HF's implementation of llama3
     def forward(self, vision_outputs: torch.Tensor):
-        if self.deep_extract:
+        if vision_outputs is None:
+            raise ValueError("vision_outputs is None! This means vision_outputs.hidden_states was None from the clip model.")
+
+        # Handle the case where hidden_states has only one element (last_hidden_state fallback)
+        # In this case, use the first/only element instead of [-2]
+        if len(vision_outputs) == 1:
+            if self.deep_extract:
+                raise ValueError(
+                    f"deep_extract=True requires multiple hidden states, but only 1 is available! "
+                    f"Cannot perform deep extraction with single hidden state."
+                )
+            x = vision_outputs[0]
+        elif self.deep_extract:
             x = torch.concat((
 				vision_outputs[-2],
 				vision_outputs[3],
@@ -166,18 +308,51 @@ class JoyLLM:
             print(f"Loading LLM: {self.model_id}")
             LLM_PATH = download_hg_model(self.model_id, "LLM")
             text_model_path = os.path.join(BASE_MODEL_PATH, "text_model")
-            modify_json_value(os.path.join(text_model_path, "adapter_config.json"), "base_model_name_or_path",
-                              LLM_PATH)
+            adapter_config_path = os.path.join(text_model_path, "adapter_config.json")
+
+            # Check if text_model_path contains a LoRA adapter
+            has_adapter = os.path.exists(adapter_config_path)
+
+            if has_adapter:
+                # Update base_model_name_or_path in adapter_config.json
+                modify_json_value(adapter_config_path, "base_model_name_or_path", LLM_PATH)
+
+            # Check if we have adapter but no PEFT library
+            if has_adapter and not HAS_PEFT:
+                raise ImportError(
+                    f"检测到 LoRA 适配器在 {text_model_path}，但没有安装 PEFT 库。"
+                    f"请运行: pip install peft"
+                )
+
             max_retries = 5  # 设置最大重试次数
             retries = 0
             while True:
                 free_vram = get_free_memory()/1024/1024
                 # print(f"现在的显存{retries}:{free_vram}")
                 if free_vram > 6400:
-                    text_model = AutoModelForCausalLM.from_pretrained(text_model_path,
-                                                              device_map=self.load_device,
-                                                              local_files_only=True,
-                                                              trust_remote_code=True, torch_dtype=self.type)
+                    if has_adapter:
+                        # Load base model first, then apply LoRA adapter
+                        base_model = AutoModelForCausalLM.from_pretrained(
+                            LLM_PATH,
+                            device_map=self.load_device,
+                            local_files_only=True,
+                            trust_remote_code=True,
+                            torch_dtype=self.type
+                        )
+                        text_model = PeftModel.from_pretrained(
+                            base_model,
+                            text_model_path,
+                            is_trainable=False
+                        )
+                    else:
+                        # Load directly from LLM_PATH (non-adapter model)
+                        text_model = AutoModelForCausalLM.from_pretrained(
+                            LLM_PATH,
+                            device_map=self.load_device,
+                            local_files_only=True,
+                            trust_remote_code=True,
+                            torch_dtype=self.type
+                        )
                     text_model.eval()
                     self.text_model = text_model
                     break
@@ -185,16 +360,32 @@ class JoyLLM:
                     clear_cache()
                     retries += 1
                     if retries > max_retries:
-                        text_model = AutoModelForCausalLM.from_pretrained(text_model_path,
-                                                                          device_map=self.load_device,
-                                                                          local_files_only=True,
-                                                                          trust_remote_code=True,
-                                                                          torch_dtype=self.type)
+                        if has_adapter:
+                            base_model = AutoModelForCausalLM.from_pretrained(
+                                LLM_PATH,
+                                device_map=self.load_device,
+                                local_files_only=True,
+                                trust_remote_code=True,
+                                torch_dtype=self.type
+                            )
+                            text_model = PeftModel.from_pretrained(
+                                base_model,
+                                text_model_path,
+                                is_trainable=False
+                            )
+                        else:
+                            text_model = AutoModelForCausalLM.from_pretrained(
+                                LLM_PATH,
+                                device_map=self.load_device,
+                                local_files_only=True,
+                                trust_remote_code=True,
+                                torch_dtype=self.type
+                            )
                         text_model.eval()
                         self.text_model = text_model
                         break
                     time.sleep(1 + retries / 2)
-            # print(f"现在呢:{get_free_memory()/1024/1024}")
+            # print(f"现在呢:{get_free_memory()/1023/1024}")
             self.current_model_id = self.model_id
         return self.text_model
 
@@ -382,7 +573,7 @@ class Joy_caption_two:
 
         text_model = joy_two_pipeline.llm.load_llm_model()
         # Embed the tokens
-        convo_embeds = text_model.model.embed_tokens(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
+        convo_embeds = get_model_embed_tokens(text_model)(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
 
         # Construct the input
         input_embeds = torch.cat([
@@ -545,7 +736,7 @@ class Joy_caption_two_advanced:
 
         text_model = joy_two_pipeline.llm.load_llm_model()
         # Embed the tokens
-        convo_embeds = text_model.model.embed_tokens(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
+        convo_embeds = get_model_embed_tokens(text_model)(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
         # Construct the input
         input_embeds = torch.cat([
             convo_embeds[:, :preamble_len],  # Part before the prompt
@@ -659,7 +850,7 @@ class Batch_joy_caption_two:
 
         text_model = joy_two_pipeline.llm.load_llm_model()
         # Embed the tokens
-        convo_embeds = text_model.model.embed_tokens(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
+        convo_embeds = get_model_embed_tokens(text_model)(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
         # Construct the input
         input_embeds = torch.cat([
             convo_embeds[:, :preamble_len],  # Part before the prompt
@@ -857,7 +1048,7 @@ class Batch_joy_caption_two_advanced:
 
         text_model = joy_two_pipeline.llm.load_llm_model()
         # Embed the tokens
-        convo_embeds = text_model.model.embed_tokens(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
+        convo_embeds = get_model_embed_tokens(text_model)(convo_tokens.unsqueeze(0).to(joy_two_pipeline.load_device))
         # Construct the input
         input_embeds = torch.cat([
             convo_embeds[:, :preamble_len],  # Part before the prompt

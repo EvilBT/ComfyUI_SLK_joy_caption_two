@@ -3,5 +3,5 @@ transformers>=4.44.0
 numpy==1.26.4
 sentencepiece==0.2.0
 pillow>=10.4.0
-bitsandbytes>=0.44.1
+bitsandbytes>=0.49.2
 peft>=0.12.0
