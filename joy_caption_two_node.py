@@ -18,8 +18,7 @@ import torchvision.transforms.functional as TVF
 
 from comfy.model_management import get_torch_device, get_free_memory
 
-from comfy.model_management import load_models_gpu, text_encoder_dtype
-from comfy.model_patcher import ModelPatcher
+from comfy.model_management import text_encoder_dtype
 from .uitls import download_hg_model, modify_json_value, clear_cache
 from .joy_config import joy_config
 
@@ -59,12 +58,14 @@ class JoyClipVisionModel:
         clip_model.requires_grad_(False)
         self.model = clip_model
 
-        self.patcher = ModelPatcher(self.model, load_device=self.load_device, offload_device=self.offload_device)
+        # 兼容 torch>=2.11：SiglipVisionModel.device 为只读属性，
+        # 不再用 ModelPatcher 包裹（它会尝试设置 model.device 触发 AttributeError）。
+        # 直接 .to() 管理显存即可（clip 视觉模型很小，约 0.6GB）。
+        self.model.to(self.load_device)
 
     def encode_image(self, pixel_values):
-        #print(f"{id(self)}之前 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
-        load_models_gpu([self.patcher], force_full_load=True, force_patch_weights=True)
-        #print(f"之后 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
+        # 直接确保模型在目标设备，避免 ModelPatcher 的 device setter 兼容问题
+        self.model.to(self.load_device)
         vision_outputs = self.model(pixel_values=pixel_values, output_hidden_states=True)
         return vision_outputs
 
@@ -136,11 +137,11 @@ class JoyImageAdapter:
         image_adapter.eval()
         self.image_adapter = image_adapter
 
-        self.patcher = ModelPatcher(self.image_adapter, load_device=self.load_device,
-                                    offload_device=self.offload_device)
+        # 同 JoyClipVisionModel：避免 ModelPatcher 的 device setter 兼容问题
+        self.image_adapter.to(self.load_device)
 
     def embedded_image(self, hidden_states):
-        load_models_gpu([self.patcher], force_full_load=True, force_patch_weights=True)
+        self.image_adapter.to(self.load_device)
         embedded_images = self.image_adapter(hidden_states)
         embedded_images.to(self.load_device)
         return embedded_images
