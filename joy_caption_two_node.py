@@ -206,8 +206,9 @@ class JoyLLM:
         torch.cuda.empty_cache()
         import gc
         gc.collect()
-        if low_vram:
-            clear_cache()
+        # 注意：不再调用 clear_cache()（其内部 unload_all_models() 会卸载
+        # ComfyUI 中其它所有模型，如同时运行的 Flux/SD 等）。low_vram 模式
+        # 只需释放本 LLM 的显存即可，避免误伤同一进程内的其它生成任务。
 
 
 class JoyTwoPipeline:
@@ -342,9 +343,10 @@ class Joy_caption_two:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
         convo = [
@@ -505,9 +507,10 @@ class Joy_caption_two_advanced:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
         convo = [
@@ -620,9 +623,10 @@ class Batch_joy_caption_two:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
         convo = [
@@ -818,9 +822,10 @@ class Batch_joy_caption_two_advanced:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
         convo = [
