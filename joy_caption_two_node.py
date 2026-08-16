@@ -29,6 +29,33 @@ BASE_MODEL_PATH = Path(folder_paths.models_dir, "Joy_caption_two")
 def tensor2pil(t_image: torch.Tensor)  -> Image:
     return Image.fromarray(np.clip(255.0 * t_image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
 
+
+def build_caption_prompt(caption_type: str, caption_length: str, name: str = "") -> str:
+    """统一解析 caption_length 并拼装 prompt，消除各 generate 方法中重复的 isinstance 解析分支。
+
+    caption_length 语义：
+      - "any"/None/"None" → 不限定长度（使用模板第 0 项，无占位符）
+      - 纯数字（如 "20"） → 限定词数（模板第 1 项，使用 {word_count}）
+      - 形容词（如 "long"/"short"） → 限定长度（模板第 2 项，使用 {length}）
+    """
+    caption_type_map = joy_config["CAPTION_TYPE_MAP"]
+    if caption_length in (None, "any", "None"):
+        map_idx = 0
+        length_token = ""
+    else:
+        try:
+            int(caption_length)          # 数字长度
+            map_idx = 1
+            length_token = caption_length
+        except (ValueError, TypeError):
+            map_idx = 2                  # 形容词长度
+            length_token = caption_length
+
+    prompt_str = list(caption_type_map[caption_type])[map_idx]
+    # 未使用的命名占位符（如 map_idx=0 时无 {length}/{word_count}）会被 str.format 安全忽略
+    prompt_str = prompt_str.format(name=name, length=length_token, word_count=length_token)
+    return prompt_str
+
 class JoyClipVisionModel:
     def __init__(self, load_device, offload_device):
         self.load_device = load_device
@@ -164,6 +191,17 @@ class JoyLLM:
 
     def load_llm_model(self):
         if self.text_model is None or self.current_model_id != self.model_id:
+            # 多模型热切换：若已加载过其它模型，先释放旧权重显存，避免
+            # 新旧两份 LLM 同时驻留 GPU 造成显存残留/OOM。
+            if self.text_model is not None:
+                try:
+                    del self.text_model
+                    self.text_model = None
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
+                clear_cache()
             print(f"Loading LLM: {self.model_id}")
             LLM_PATH = download_hg_model(self.model_id, "LLM")
             text_model_path = os.path.join(BASE_MODEL_PATH, "text_model")
@@ -301,29 +339,8 @@ class Joy_caption_two:
         if joy_two_pipeline.clip_model is None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
-
-        prompt_str = prompt_str.format(length=caption_length, word_count=caption_length)
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类）
+        prompt_str = build_caption_prompt(caption_type, caption_length)
 
         # For debugging
         # print(f"Prompt: {prompt_str}")
@@ -457,34 +474,12 @@ class Joy_caption_two_advanced:
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，含 name）
+        prompt_str = build_caption_prompt(caption_type, caption_length, name)
 
         # Add extra options
         if len(extra_options) > 0:
             prompt_str += " " + " ".join(extra_options)
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(name=name, length=caption_length, word_count=caption_length)
 
         if custom_prompt.strip() != "":
             prompt_str = custom_prompt.strip()
@@ -705,30 +700,8 @@ class Batch_joy_caption_two:
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(length=caption_length, word_count=caption_length)
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类）
+        prompt_str = build_caption_prompt(caption_type, caption_length)
 
         # For debugging
         print(f"Prompt: {prompt_str}")
@@ -739,6 +712,7 @@ class Batch_joy_caption_two:
         finished_image_count = 0
         error_image_count = 0
         image_count = 0
+        error_files = []
 
         for filename in os.listdir(input_dir):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".bmp", ".webp")):
@@ -756,16 +730,20 @@ class Batch_joy_caption_two:
                     with Image.open(image_path) as img:
                         if img.mode == 'RGBA':
                             img = img.convert('RGB')
-                        pbar.update_absolute(step, image_count)
                         image = img.resize((384, 384), Image.LANCZOS)
                         caption = self.generate_caption(joy_two_pipeline, image, prompt_str)
                         with open(text_path, 'w', encoding='utf-8') as f:
                             f.write(caption)
                     finished_image_count += 1
                 except Exception as e:
+                    # 单张失败不影响整批：记录文件名并继续处理后续图片
                     print(f"Error processing {filename} :{e}")
                     error_image_count += 1
-                step += 1
+                    error_files.append(filename)
+                finally:
+                    step += 1
+                    # 进度条在每张处理完成后更新，反映真实进度
+                    pbar.update_absolute(step, image_count)
 
 
         # Preprocess image
@@ -774,7 +752,14 @@ class Batch_joy_caption_two:
 
         joy_two_pipeline.llm.clear_gpu(low_vram)
 
-        return (f"result: finished count: {finished_image_count}, error count: {error_image_count}", )
+        if image_count == 0:
+            result_msg = "result: 输入目录中未找到支持的图片文件"
+        elif error_image_count == 0:
+            result_msg = f"result: finished count: {finished_image_count}, error count: 0"
+        else:
+            result_msg = (f"result: finished count: {finished_image_count}, error count: {error_image_count}\n"
+                          f"失败文件: {', '.join(error_files)}")
+        return (result_msg, )
 
 class Batch_joy_caption_two_advanced:
 
@@ -907,34 +892,12 @@ class Batch_joy_caption_two_advanced:
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，含 name）
+        prompt_str = build_caption_prompt(caption_type, caption_length, name)
 
         # Add extra options
         if len(extra_options) > 0:
             prompt_str += " " + " ".join(extra_options)
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(name=name, length=caption_length, word_count=caption_length)
 
         if custom_prompt.strip() != "":
             prompt_str = custom_prompt.strip()
@@ -948,6 +911,7 @@ class Batch_joy_caption_two_advanced:
         finished_image_count = 0
         error_image_count = 0
         image_count = 0
+        error_files = []
 
         for filename in os.listdir(input_dir):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".bmp", ".webp")):
@@ -967,7 +931,6 @@ class Batch_joy_caption_two_advanced:
                             image = img.convert('RGB').resize((384, 384), Image.LANCZOS)
                         else:
                             image = img.resize((384, 384), Image.LANCZOS)
-                        pbar.update_absolute(step, image_count)
                         caption = self.generate_caption(joy_two_pipeline, image, prompt_str, top_p, temperature)
                         if prefix_caption:
                             caption = f"{prefix_caption} {caption}"
@@ -983,9 +946,14 @@ class Batch_joy_caption_two_advanced:
                             f.write(caption)
                     finished_image_count += 1
                 except Exception as e:
+                    # 单张失败不影响整批：记录文件名并继续处理后续图片
                     print(f"Error processing {filename} :{e}")
                     error_image_count += 1
-                step += 1
+                    error_files.append(filename)
+                finally:
+                    step += 1
+                    # 进度条在每张处理完成后更新，反映真实进度
+                    pbar.update_absolute(step, image_count)
 
 
         # Preprocess image
@@ -994,7 +962,14 @@ class Batch_joy_caption_two_advanced:
 
         joy_two_pipeline.llm.clear_gpu(low_vram)
 
-        return (f"result: finished count: {finished_image_count}, error count: {error_image_count}", )
+        if image_count == 0:
+            result_msg = "result: 输入目录中未找到支持的图片文件"
+        elif error_image_count == 0:
+            result_msg = f"result: finished count: {finished_image_count}, error count: 0"
+        else:
+            result_msg = (f"result: finished count: {finished_image_count}, error count: {error_image_count}\n"
+                          f"失败文件: {', '.join(error_files)}")
+        return (result_msg, )
 
 class Joy_extra_options:
     def __init__(self):
@@ -1023,3 +998,45 @@ class Joy_extra_options:
             if selected:
                 values.append(option)
         return (values, )
+
+
+class Joy_caption_two_output:
+    """原生文本输出/预览节点：将 caption 结果在 ComfyUI 界面直接展示（OUTPUT_NODE），
+    并可选写入 txt 文件。可与 Joy_caption_two / Batch 节点的 STRING 输出相连。
+    """
+
+    def __init__(self):
+        pass
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": ""}),
+            },
+            "optional": {
+                "file_path": ("STRING", {"default": "", "multiline": False}),
+            }
+        }
+
+    CATEGORY = "SLK/LLM"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+
+    def run(self, text, file_path=""):
+        # 可选落盘：传入文件路径则写入（目录不存在时自动创建）
+        if file_path and file_path.strip():
+            fp = file_path.strip()
+            parent = os.path.dirname(fp)
+            if parent and not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        # OUTPUT_NODE：通过 ui 在界面预览文本；result 继续向下游传递
+        return {
+            "ui": {"text": (text,)},
+            "result": (text,)
+        }
