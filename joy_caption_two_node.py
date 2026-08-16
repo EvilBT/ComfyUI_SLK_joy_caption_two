@@ -536,6 +536,7 @@ class Joy_caption_two_advanced:
 
         # Build the conversation
         system_prompt = build_system_prompt(caption_language)
+        print(f"[JoyCaption advanced] language={caption_language!r} system_prompt={system_prompt!r}")
         convo = [
             {
                 "role": "system",
