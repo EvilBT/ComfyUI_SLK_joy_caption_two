@@ -1,4 +1,9 @@
 {
+  "CAPTION_LANG": [
+    "English",
+    "中文"
+  ],
+  "DEFAULT_CAPTION_LANG": "English",
   "CAPTION_TYPE_MAP": {
     "Descriptive": [
       "Write a descriptive caption for this image in a formal tone.",
@@ -98,6 +103,60 @@
 	"Include whether the image is sfw, suggestive, or nsfw.",
 	"ONLY describe the most important elements of the image."
   ],
+  "CAPTION_TYPE_MAP_ZH": {
+    "Descriptive": [
+      "用正式的语气为这张图片写一段描述性说明。",
+      "用正式的语气为这张图片写一段描述性说明，字数控制在 {word_count} 字以内。",
+      "用正式的语气为这张图片写一段{length}的描述性说明。"
+    ],
+    "Descriptive (Informal)": [
+      "用轻松随意的语气为这张图片写一段描述性说明。",
+      "用轻松随意的语气为这张图片写一段描述性说明，字数控制在 {word_count} 字以内。",
+      "用轻松随意的语气为这张图片写一段{length}的描述性说明。"
+    ],
+    "Training Prompt": [
+      "为这张图片写一个 stable diffusion 提示词。",
+      "为这张图片写一个 stable diffusion 提示词，字数控制在 {word_count} 字以内。",
+      "为这张图片写一个{length}的 stable diffusion 提示词。"
+    ],
+    "MidJourney": [
+      "为这张图片写一个 MidJourney 提示词。",
+      "为这张图片写一个 MidJourney 提示词，字数控制在 {word_count} 字以内。",
+      "为这张图片写一个{length}的 MidJourney 提示词。"
+    ],
+    "Booru tag list": [
+      "为这张图片列出一组 Booru 标签。",
+      "为这张图片列出一组 Booru 标签，数量控制在 {word_count} 个以内。",
+      "为这张图片列出一组{length}的 Booru 标签。"
+    ],
+    "Booru-like tag list": [
+      "为这张图片列出一组类似 Booru 的标签。",
+      "为这张图片列出一组类似 Booru 的标签，数量控制在 {word_count} 个以内。",
+      "为这张图片列出一组{length}的类似 Booru 标签。"
+    ],
+    "Art Critic": [
+      "像艺术评论家一样分析这张图片，包括其构图、风格、象征意义、色彩与光线的运用，以及可能所属的艺术流派等。",
+      "像艺术评论家一样分析这张图片，包括其构图、风格、象征意义、色彩与光线的运用，以及可能所属的艺术流派等。整体控制在 {word_count} 字以内。",
+      "像艺术评论家一样{length}地分析这张图片，包括其构图、风格、象征意义、色彩与光线的运用，以及可能所属的艺术流派等。"
+    ],
+    "Product Listing": [
+      "以商品上架文案的口吻为这张图片写一段说明。",
+      "以商品上架文案的口吻为这张图片写一段说明，字数控制在 {word_count} 字以内。",
+      "以商品上架文案的口吻为这张图片写一段{length}的说明。"
+    ],
+    "Social Media Post": [
+      "以社交媒体帖子的口吻为这张图片写一段说明。",
+      "以社交媒体帖子的口吻为这张图片写一段说明，字数控制在 {word_count} 字以内。",
+      "以社交媒体帖子的口吻为这张图片写一段{length}的说明。"
+    ]
+  },
+  "ZH_LENGTH": {
+    "very short": "极短",
+    "short": "简短",
+    "medium-length": "中等长度",
+    "long": "详细",
+    "very long": "极为详细"
+  },
   "model": [
     "unsloth/Meta-Llama-3.1-8B-Instruct-bnb-4bit",
     "unsloth/Meta-Llama-3.1-8B-Instruct",

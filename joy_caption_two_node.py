@@ -10,6 +10,7 @@ import torch
 import torch.amp.autocast_mode
 from PIL import Image
 import os
+import json
 
 import comfy.model_management
 import comfy.utils
@@ -18,17 +19,66 @@ import torchvision.transforms.functional as TVF
 
 from comfy.model_management import get_torch_device, get_free_memory
 
-from comfy.model_management import load_models_gpu, text_encoder_dtype
-from comfy.model_patcher import ModelPatcher
+from comfy.model_management import text_encoder_dtype
 from .uitls import download_hg_model, modify_json_value, clear_cache
 from .joy_config import joy_config
 
 DEVICE = get_torch_device()
 
+# 语言枚举由 joy_config.json 的 CAPTION_LANG 驱动：中文用户/AIGODLIKE 翻译包
+# 只需改配置即可增删语言，不必再动节点代码（见 CAPTION_TYPE_MAP / CAPTION_TYPE_MAP_ZH）。
+CAPTION_LANGUAGES = list(joy_config.get("CAPTION_LANG") or ["English", "中文"])
+DEFAULT_CAPTION_LANGUAGE = joy_config.get("DEFAULT_CAPTION_LANG") or CAPTION_LANGUAGES[0]
+
 BASE_MODEL_PATH = Path(folder_paths.models_dir, "Joy_caption_two")
 
 def tensor2pil(t_image: torch.Tensor)  -> Image:
     return Image.fromarray(np.clip(255.0 * t_image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
+
+
+def build_system_prompt(language: str = "English") -> str:
+    """语言相关的系统提示：中文模式显式要求只输出简体中文。
+
+    仅靠中文 user 模板，Llama-3.1-8B 仍会回英文（尤其 Training Prompt 类任务），
+    因此中文系统提示必须明确约束输出语言。
+    """
+    if language == "中文":
+        return "你是一个专业的图像描述助手。请始终只使用简体中文回答，不要输出任何英文。"
+    return "You are a helpful image captioner."
+
+
+def build_caption_prompt(caption_type: str, caption_length: str, name: str = "", language: str = "English") -> str:
+    """统一解析 caption_length 并拼装 prompt，消除各 generate 方法中重复的 isinstance 解析分支。
+
+    caption_length 语义：
+      - "any"/None/"None" → 不限定长度（使用模板第 0 项，无占位符）
+      - 纯数字（如 "20"） → 限定词数（模板第 1 项，使用 {word_count}）
+      - 形容词（如 "long"/"short"） → 限定长度（模板第 2 项，使用 {length}）
+    language: "English" 使用 CAPTION_TYPE_MAP，"中文" 使用 CAPTION_TYPE_MAP_ZH
+              （中文模板下，英文形容词会被映射为中文，如 long→详细）。
+    """
+    map_key = "CAPTION_TYPE_MAP_ZH" if language == "中文" else "CAPTION_TYPE_MAP"
+    caption_type_map = joy_config[map_key]
+    if caption_length in (None, "any", "None"):
+        map_idx = 0
+        length_token = ""
+    else:
+        try:
+            int(caption_length)          # 数字长度
+            map_idx = 1
+            length_token = caption_length
+        except (ValueError, TypeError):
+            map_idx = 2                  # 形容词长度
+            # 中文模式下把英文长度形容词翻译为中文，避免模板里混入英文词
+            if language == "中文":
+                length_token = joy_config.get("ZH_LENGTH", {}).get(caption_length, caption_length)
+            else:
+                length_token = caption_length
+
+    prompt_str = list(caption_type_map[caption_type])[map_idx]
+    # 未使用的命名占位符（如 map_idx=0 时无 {length}/{word_count}）会被 str.format 安全忽略
+    prompt_str = prompt_str.format(name=name, length=length_token, word_count=length_token)
+    return prompt_str
 
 class JoyClipVisionModel:
     def __init__(self, load_device, offload_device):
@@ -59,12 +109,14 @@ class JoyClipVisionModel:
         clip_model.requires_grad_(False)
         self.model = clip_model
 
-        self.patcher = ModelPatcher(self.model, load_device=self.load_device, offload_device=self.offload_device)
+        # 兼容 torch>=2.11：SiglipVisionModel.device 为只读属性，
+        # 不再用 ModelPatcher 包裹（它会尝试设置 model.device 触发 AttributeError）。
+        # 直接 .to() 管理显存即可（clip 视觉模型很小，约 0.6GB）。
+        self.model.to(self.load_device)
 
     def encode_image(self, pixel_values):
-        #print(f"{id(self)}之前 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
-        load_models_gpu([self.patcher], force_full_load=True, force_patch_weights=True)
-        #print(f"之后 in JoyClipVisionModel: {next(self.model.parameters()).device}")  # 打印模型参数的设备
+        # 直接确保模型在目标设备，避免 ModelPatcher 的 device setter 兼容问题
+        self.model.to(self.load_device)
         vision_outputs = self.model(pixel_values=pixel_values, output_hidden_states=True)
         return vision_outputs
 
@@ -136,11 +188,11 @@ class JoyImageAdapter:
         image_adapter.eval()
         self.image_adapter = image_adapter
 
-        self.patcher = ModelPatcher(self.image_adapter, load_device=self.load_device,
-                                    offload_device=self.offload_device)
+        # 同 JoyClipVisionModel：避免 ModelPatcher 的 device setter 兼容问题
+        self.image_adapter.to(self.load_device)
 
     def embedded_image(self, hidden_states):
-        load_models_gpu([self.patcher], force_full_load=True, force_patch_weights=True)
+        self.image_adapter.to(self.load_device)
         embedded_images = self.image_adapter(hidden_states)
         embedded_images.to(self.load_device)
         return embedded_images
@@ -163,6 +215,17 @@ class JoyLLM:
 
     def load_llm_model(self):
         if self.text_model is None or self.current_model_id != self.model_id:
+            # 多模型热切换：若已加载过其它模型，先释放旧权重显存，避免
+            # 新旧两份 LLM 同时驻留 GPU 造成显存残留/OOM。
+            if self.text_model is not None:
+                try:
+                    del self.text_model
+                    self.text_model = None
+                    import gc
+                    gc.collect()
+                except Exception:
+                    pass
+                clear_cache()
             print(f"Loading LLM: {self.model_id}")
             LLM_PATH = download_hg_model(self.model_id, "LLM")
             text_model_path = os.path.join(BASE_MODEL_PATH, "text_model")
@@ -205,8 +268,9 @@ class JoyLLM:
         torch.cuda.empty_cache()
         import gc
         gc.collect()
-        if low_vram:
-            clear_cache()
+        # 注意：不再调用 clear_cache()（其内部 unload_all_models() 会卸载
+        # ComfyUI 中其它所有模型，如同时运行的 Flux/SD 等）。low_vram 模式
+        # 只需释放本 LLM 的显存即可，避免误伤同一进程内的其它生成任务。
 
 
 class JoyTwoPipeline:
@@ -284,6 +348,7 @@ class Joy_caption_two:
                 "joy_two_pipeline": ("JoyTwoPipeline",),
                 "image": ("IMAGE",),
                 "caption_type": (caption_types, {}),
+                "caption_language": (CAPTION_LANGUAGES, {"default": DEFAULT_CAPTION_LANGUAGE}),
                 "caption_length": (caption_lengths, {"default": "long"}),
                 "low_vram": ("BOOLEAN", {"default": False}),
             }
@@ -293,35 +358,14 @@ class Joy_caption_two:
     RETURN_TYPES = ("STRING",)
     FUNCTION = "generate"
 
-    def generate(self, joy_two_pipeline: JoyTwoPipeline, image, caption_type, caption_length, low_vram):
+    def generate(self, joy_two_pipeline: JoyTwoPipeline, image, caption_type, caption_length, caption_language, low_vram):
         torch.cuda.empty_cache()
 
         if joy_two_pipeline.clip_model is None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
-
-        prompt_str = prompt_str.format(length=caption_length, word_count=caption_length)
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，支持中英）
+        prompt_str = build_caption_prompt(caption_type, caption_length, "", caption_language)
 
         # For debugging
         # print(f"Prompt: {prompt_str}")
@@ -341,15 +385,17 @@ class Joy_caption_two:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
+        system_prompt = build_system_prompt(caption_language)
         convo = [
             {
                 "role": "system",
-                "content": "You are a helpful image captioner.",
+                "content": system_prompt,
             },
             {
                 "role": "user",
@@ -435,6 +481,7 @@ class Joy_caption_two_advanced:
                 "image": ("IMAGE",),
                 "extra_options": ("Extra_Options", ),
                 "caption_type": (caption_types, {}),
+                "caption_language": (CAPTION_LANGUAGES, {"default": DEFAULT_CAPTION_LANGUAGE}),
                 "caption_length": (caption_lengths, {"default": "long"}),
                 "name": ("STRING", {"default": ""}),
                 "custom_prompt": ("STRING", {"default": ""}),
@@ -448,40 +495,18 @@ class Joy_caption_two_advanced:
     RETURN_TYPES = ("STRING",)
     FUNCTION = "generate"
 
-    def generate(self, joy_two_pipeline: JoyTwoPipeline, image, extra_options, caption_type, caption_length, name, custom_prompt, low_vram, top_p, temperature):
+    def generate(self, joy_two_pipeline: JoyTwoPipeline, image, extra_options, caption_type, caption_length, caption_language, name, custom_prompt, low_vram, top_p, temperature):
         torch.cuda.empty_cache()
 
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，含 name，支持中英）
+        prompt_str = build_caption_prompt(caption_type, caption_length, name, caption_language)
 
         # Add extra options
         if len(extra_options) > 0:
             prompt_str += " " + " ".join(extra_options)
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(name=name, length=caption_length, word_count=caption_length)
 
         if custom_prompt.strip() != "":
             prompt_str = custom_prompt.strip()
@@ -504,15 +529,18 @@ class Joy_caption_two_advanced:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
+        system_prompt = build_system_prompt(caption_language)
+        print(f"[JoyCaption advanced] language={caption_language!r} system_prompt={system_prompt!r}")
         convo = [
             {
                 "role": "system",
-                "content": "You are a helpful image captioner.",
+                "content": system_prompt,
             },
             {
                 "role": "user",
@@ -598,8 +626,11 @@ class Batch_joy_caption_two:
                 "input_dir": ("STRING", {"default": ""}),
                 "output_dir": ("STRING", {"default": ""}),
                 "caption_type": (caption_types, {}),
+                "caption_language": (CAPTION_LANGUAGES, {"default": DEFAULT_CAPTION_LANGUAGE}),
                 "caption_length": (caption_lengths, {"default": "long"}),
                 "low_vram": ("BOOLEAN", {"default": False}),
+                "output_format": (["txt", "json", "both"], {"default": "txt"}),
+                "summary_name": ("STRING", {"default": "captions_summary.json"}),
             }
         }
 
@@ -607,7 +638,7 @@ class Batch_joy_caption_two:
     RETURN_TYPES = ("STRING",)
     FUNCTION = "generate"
 
-    def generate_caption(self, joy_two_pipeline: JoyTwoPipeline, image, prompt, low_vram=True):
+    def generate_caption(self, joy_two_pipeline: JoyTwoPipeline, image, prompt, low_vram=True, language="English"):
         torch.cuda.empty_cache()
         pixel_values = TVF.pil_to_tensor(image).unsqueeze(0) / 255.0
         pixel_values = TVF.normalize(pixel_values, [0.5], [0.5])
@@ -619,15 +650,17 @@ class Batch_joy_caption_two:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
+        system_prompt = build_system_prompt(language)
         convo = [
             {
                 "role": "system",
-                "content": "You are a helpful image captioner.",
+                "content": system_prompt,
             },
             {
                 "role": "user",
@@ -694,46 +727,29 @@ class Batch_joy_caption_two:
 
         return caption.strip()
 
-    def generate(self, joy_two_pipeline: JoyTwoPipeline, input_dir, output_dir, caption_type, caption_length, low_vram):
+    def generate(self, joy_two_pipeline: JoyTwoPipeline, input_dir, output_dir, caption_type, caption_length,
+                 caption_language, low_vram, output_format="txt", summary_name="captions_summary.json"):
         torch.cuda.empty_cache()
 
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(length=caption_length, word_count=caption_length)
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，支持中英）
+        prompt_str = build_caption_prompt(caption_type, caption_length, "", caption_language)
 
         # For debugging
         print(f"Prompt: {prompt_str}")
 
         if output_dir is None or output_dir.strip() == "":
             output_dir = input_dir
+        # #9 输出目录不存在时自动创建（支持输出到指定子目录）
+        os.makedirs(output_dir, exist_ok=True)
 
         finished_image_count = 0
         error_image_count = 0
         image_count = 0
+        error_files = []
+        summary = {}  # #9 JSON 汇总： {图片文件名: caption}
 
         for filename in os.listdir(input_dir):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".bmp", ".webp")):
@@ -744,23 +760,32 @@ class Batch_joy_caption_two:
         for filename in os.listdir(input_dir):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".bmp", ".webp")):
                 image_path = os.path.join(input_dir, filename)
-                text_path = os.path.join(output_dir, os.path.splitext(filename)[0] + '.txt')
+                stem = os.path.splitext(filename)[0]
+                text_path = os.path.join(output_dir, stem + '.txt')
 
                 try:
                     print(f"打开{image_path}")
                     with Image.open(image_path) as img:
                         if img.mode == 'RGBA':
                             img = img.convert('RGB')
-                        pbar.update_absolute(step, image_count)
                         image = img.resize((384, 384), Image.LANCZOS)
-                        caption = self.generate_caption(joy_two_pipeline, image, prompt_str)
-                        with open(text_path, 'w', encoding='utf-8') as f:
-                            f.write(caption)
+                        caption = self.generate_caption(joy_two_pipeline, image, prompt_str, low_vram, caption_language)
+                        # #9 按 output_format 落盘
+                        if output_format in ("txt", "both"):
+                            with open(text_path, 'w', encoding='utf-8') as f:
+                                f.write(caption)
+                        if output_format in ("json", "both"):
+                            summary[filename] = caption
                     finished_image_count += 1
                 except Exception as e:
+                    # 单张失败不影响整批：记录文件名并继续处理后续图片
                     print(f"Error processing {filename} :{e}")
                     error_image_count += 1
-                step += 1
+                    error_files.append(filename)
+                finally:
+                    step += 1
+                    # 进度条在每张处理完成后更新，反映真实进度
+                    pbar.update_absolute(step, image_count)
 
 
         # Preprocess image
@@ -769,7 +794,20 @@ class Batch_joy_caption_two:
 
         joy_two_pipeline.llm.clear_gpu(low_vram)
 
-        return (f"result: finished count: {finished_image_count}, error count: {error_image_count}", )
+        # #9 写出 JSON 汇总文件
+        if output_format in ("json", "both") and summary_name.strip():
+            summary_path = os.path.join(output_dir, summary_name.strip())
+            with open(summary_path, 'w', encoding='utf-8') as f:
+                json.dump(summary, f, ensure_ascii=False, indent=2)
+
+        if image_count == 0:
+            result_msg = "result: 输入目录中未找到支持的图片文件"
+        elif error_image_count == 0:
+            result_msg = f"result: finished count: {finished_image_count}, error count: 0"
+        else:
+            result_msg = (f"result: finished count: {finished_image_count}, error count: {error_image_count}\n"
+                          f"失败文件: {', '.join(error_files)}")
+        return (result_msg, )
 
 class Batch_joy_caption_two_advanced:
 
@@ -790,6 +828,7 @@ class Batch_joy_caption_two_advanced:
                 "start_index": ("INT", {"default": 1, "min": 0, "max": 9999999, "step": 1}),
                 "extra_options": ("Extra_Options", ),
                 "caption_type": (caption_types, {}),
+                "caption_language": (CAPTION_LANGUAGES, {"default": DEFAULT_CAPTION_LANGUAGE}),
                 "caption_length": (caption_lengths, {"default": "long"}),
                 "name": ("STRING", {"default": ""}),
                 "custom_prompt": ("STRING", {"default": ""}),
@@ -798,6 +837,8 @@ class Batch_joy_caption_two_advanced:
                 "temperature": ("FLOAT", {"default": 0.6, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "prefix_caption": ("STRING", {"default": ""}),
                 "suffix_caption": ("STRING", {"default": ""}),
+                "output_format": (["txt", "json", "both"], {"default": "txt"}),
+                "summary_name": ("STRING", {"default": "captions_summary.json"}),
             }
         }
 
@@ -805,7 +846,7 @@ class Batch_joy_caption_two_advanced:
     RETURN_TYPES = ("STRING",)
     FUNCTION = "generate"
 
-    def generate_caption(self, joy_two_pipeline: JoyTwoPipeline, image, prompt, top_p=0.9, temperature=0.6, low_vram=True):
+    def generate_caption(self, joy_two_pipeline: JoyTwoPipeline, image, prompt, top_p=0.9, temperature=0.6, low_vram=True, language="English"):
         torch.cuda.empty_cache()
         pixel_values = TVF.pil_to_tensor(image).unsqueeze(0) / 255.0
         pixel_values = TVF.normalize(pixel_values, [0.5], [0.5])
@@ -817,15 +858,17 @@ class Batch_joy_caption_two_advanced:
             vision_outputs = joy_two_pipeline.clip_model.encode_image(pixel_values)
             embedded_images = joy_two_pipeline.image_adapter.embedded_image(vision_outputs.hidden_states)
 
+        # 不再在 low_vram 下调用 clear_cache()：它会 unload_all_models() 误伤
+        # 同进程内其它生成模型。pixel_values 显存由后续常规回收即可。
         if low_vram:
             pixel_values.to(joy_two_pipeline.offload_device)
-            clear_cache()
 
         # Build the conversation
+        system_prompt = build_system_prompt(language)
         convo = [
             {
                 "role": "system",
-                "content": "You are a helpful image captioner.",
+                "content": system_prompt,
             },
             {
                 "role": "user",
@@ -894,41 +937,19 @@ class Batch_joy_caption_two_advanced:
         return caption.strip()
 
     def generate(self, joy_two_pipeline: JoyTwoPipeline, input_dir, output_dir, rename, prefix_name, start_index,
-                 extra_options, caption_type, caption_length, name, custom_prompt, low_vram, top_p, temperature,
-                 prefix_caption, suffix_caption):
+                 extra_options, caption_type, caption_length, caption_language, name, custom_prompt, low_vram, top_p, temperature,
+                 prefix_caption, suffix_caption, output_format="txt", summary_name="captions_summary.json"):
         torch.cuda.empty_cache()
 
         if joy_two_pipeline.clip_model == None:
             joy_two_pipeline.parent.loadModels()
 
-        # 'any' means no length specified
-        length = None if caption_length == "any" else caption_length
-
-        if isinstance(length, str):
-            try:
-                length = int(length)
-            except ValueError:
-                pass
-
-        # Build prompt
-        if length is None:
-            map_idx = 0
-        elif isinstance(length, int):
-            map_idx = 1
-        elif isinstance(length, str):
-            map_idx = 2
-        else:
-            raise ValueError(f"Invalid caption length: {length}")
-
-        caption_type_map = joy_config["CAPTION_TYPE_MAP"]
-        prompt_str = list(caption_type_map[caption_type])[map_idx]
+        # 统一解析 caption_length 并拼装 prompt（"any"/数字/形容词 三类，含 name，支持中英）
+        prompt_str = build_caption_prompt(caption_type, caption_length, name, caption_language)
 
         # Add extra options
         if len(extra_options) > 0:
             prompt_str += " " + " ".join(extra_options)
-
-        # Add name, length, word_count
-        prompt_str = prompt_str.format(name=name, length=caption_length, word_count=caption_length)
 
         if custom_prompt.strip() != "":
             prompt_str = custom_prompt.strip()
@@ -938,10 +959,14 @@ class Batch_joy_caption_two_advanced:
 
         if output_dir is None or output_dir.strip() == "":
             output_dir = input_dir
+        # #9 输出目录不存在时自动创建（支持输出到指定子目录）
+        os.makedirs(output_dir, exist_ok=True)
 
         finished_image_count = 0
         error_image_count = 0
         image_count = 0
+        error_files = []
+        summary = {}  # #9 JSON 汇总： {图片文件名: caption}
 
         for filename in os.listdir(input_dir):
             if filename.lower().endswith((".jpg", ".png", ".jpeg", ".bmp", ".webp")):
@@ -961,25 +986,35 @@ class Batch_joy_caption_two_advanced:
                             image = img.convert('RGB').resize((384, 384), Image.LANCZOS)
                         else:
                             image = img.resize((384, 384), Image.LANCZOS)
-                        pbar.update_absolute(step, image_count)
-                        caption = self.generate_caption(joy_two_pipeline, image, prompt_str, top_p, temperature)
+                        caption = self.generate_caption(joy_two_pipeline, image, prompt_str, top_p, temperature, caption_language)
                         if prefix_caption:
                             caption = f"{prefix_caption} {caption}"
                         if suffix_caption:
                             caption = f"{caption} {suffix_caption}"
+                        final_name = filename
                         if rename:
                             new_filename = f"{prefix_name}_{start_index + finished_image_count}{os.path.splitext(filename)[1]}"
                             new_image_path = os.path.join(output_dir, new_filename)
                             shutil.copyfile(image_path, new_image_path)
                             text_path = os.path.join(output_dir, os.path.splitext(new_filename)[0] + '.txt')
+                            final_name = new_filename
 
-                        with open(text_path, 'w', encoding='utf-8') as f:
-                            f.write(caption)
+                        # #9 按 output_format 落盘
+                        if output_format in ("txt", "both"):
+                            with open(text_path, 'w', encoding='utf-8') as f:
+                                f.write(caption)
+                        if output_format in ("json", "both"):
+                            summary[final_name] = caption
                     finished_image_count += 1
                 except Exception as e:
+                    # 单张失败不影响整批：记录文件名并继续处理后续图片
                     print(f"Error processing {filename} :{e}")
                     error_image_count += 1
-                step += 1
+                    error_files.append(filename)
+                finally:
+                    step += 1
+                    # 进度条在每张处理完成后更新，反映真实进度
+                    pbar.update_absolute(step, image_count)
 
 
         # Preprocess image
@@ -988,7 +1023,20 @@ class Batch_joy_caption_two_advanced:
 
         joy_two_pipeline.llm.clear_gpu(low_vram)
 
-        return (f"result: finished count: {finished_image_count}, error count: {error_image_count}", )
+        # #9 写出 JSON 汇总文件
+        if output_format in ("json", "both") and summary_name.strip():
+            summary_path = os.path.join(output_dir, summary_name.strip())
+            with open(summary_path, 'w', encoding='utf-8') as f:
+                json.dump(summary, f, ensure_ascii=False, indent=2)
+
+        if image_count == 0:
+            result_msg = "result: 输入目录中未找到支持的图片文件"
+        elif error_image_count == 0:
+            result_msg = f"result: finished count: {finished_image_count}, error count: 0"
+        else:
+            result_msg = (f"result: finished count: {finished_image_count}, error count: {error_image_count}\n"
+                          f"失败文件: {', '.join(error_files)}")
+        return (result_msg, )
 
 class Joy_extra_options:
     def __init__(self):
@@ -1017,3 +1065,45 @@ class Joy_extra_options:
             if selected:
                 values.append(option)
         return (values, )
+
+
+class Joy_caption_two_output:
+    """原生文本输出/预览节点：将 caption 结果在 ComfyUI 界面直接展示（OUTPUT_NODE），
+    并可选写入 txt 文件。可与 Joy_caption_two / Batch 节点的 STRING 输出相连。
+    """
+
+    def __init__(self):
+        pass
+
+    @classmethod
+    def INPUT_TYPES(s):
+        return {
+            "required": {
+                "text": ("STRING", {"multiline": True, "default": ""}),
+            },
+            "optional": {
+                "file_path": ("STRING", {"default": "", "multiline": False}),
+            }
+        }
+
+    CATEGORY = "SLK/LLM"
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("text",)
+    FUNCTION = "run"
+    OUTPUT_NODE = True
+
+    def run(self, text, file_path=""):
+        # 可选落盘：传入文件路径则写入（目录不存在时自动创建）
+        if file_path and file_path.strip():
+            fp = file_path.strip()
+            parent = os.path.dirname(fp)
+            if parent and not os.path.exists(parent):
+                os.makedirs(parent, exist_ok=True)
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(text)
+
+        # OUTPUT_NODE：通过 ui 在界面预览文本；result 继续向下游传递
+        return {
+            "ui": {"text": (text,)},
+            "result": (text,)
+        }

@@ -7,8 +7,10 @@ from comfy.model_management import unload_all_models, soft_empty_cache
 
 # 下载hg 模型到本地
 def download_hg_model(model_id:str, exDir:str=''):
-    # 下载本地
-    model_checkpoint = os.path.join(folder_paths.models_dir, exDir, os.path.basename(model_id))
+    # 本地目录直接使用 model_id 作为子路径（如 "google/siglip-so400m-patch14-384"
+    # 直接落在 models/clip/google/siglip-so400m-patch14-384）。
+    # 注意：不能用 os.path.basename(model_id)，否则 "org/repo" 会被截断成 "org" 导致路径错误。
+    model_checkpoint = os.path.join(folder_paths.models_dir, exDir, model_id)
     print(model_checkpoint)
     if not os.path.exists(model_checkpoint):
         from huggingface_hub import snapshot_download

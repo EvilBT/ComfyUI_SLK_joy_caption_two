@@ -1,0 +1,7 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Local test / temp scripts
+test_logic.py
+test_output_node.py
