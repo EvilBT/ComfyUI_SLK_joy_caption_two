@@ -36,6 +36,17 @@ def tensor2pil(t_image: torch.Tensor)  -> Image:
     return Image.fromarray(np.clip(255.0 * t_image.cpu().numpy().squeeze(), 0, 255).astype(np.uint8))
 
 
+def build_system_prompt(language: str = "English") -> str:
+    """语言相关的系统提示：中文模式显式要求只输出简体中文。
+
+    仅靠中文 user 模板，Llama-3.1-8B 仍会回英文（尤其 Training Prompt 类任务），
+    因此中文系统提示必须明确约束输出语言。
+    """
+    if language == "中文":
+        return "你是一个专业的图像描述助手。请始终只使用简体中文回答，不要输出任何英文。"
+    return "You are a helpful image captioner."
+
+
 def build_caption_prompt(caption_type: str, caption_length: str, name: str = "", language: str = "English") -> str:
     """统一解析 caption_length 并拼装 prompt，消除各 generate 方法中重复的 isinstance 解析分支。
 
@@ -380,7 +391,7 @@ class Joy_caption_two:
             pixel_values.to(joy_two_pipeline.offload_device)
 
         # Build the conversation
-        system_prompt = "你是一个有用的图像描述助手。" if caption_language == "中文" else "You are a helpful image captioner."
+        system_prompt = build_system_prompt(caption_language)
         convo = [
             {
                 "role": "system",
@@ -524,7 +535,7 @@ class Joy_caption_two_advanced:
             pixel_values.to(joy_two_pipeline.offload_device)
 
         # Build the conversation
-        system_prompt = "你是一个有用的图像描述助手。" if caption_language == "中文" else "You are a helpful image captioner."
+        system_prompt = build_system_prompt(caption_language)
         convo = [
             {
                 "role": "system",
@@ -644,7 +655,7 @@ class Batch_joy_caption_two:
             pixel_values.to(joy_two_pipeline.offload_device)
 
         # Build the conversation
-        system_prompt = "你是一个有用的图像描述助手。" if language == "中文" else "You are a helpful image captioner."
+        system_prompt = build_system_prompt(language)
         convo = [
             {
                 "role": "system",
@@ -852,7 +863,7 @@ class Batch_joy_caption_two_advanced:
             pixel_values.to(joy_two_pipeline.offload_device)
 
         # Build the conversation
-        system_prompt = "你是一个有用的图像描述助手。" if language == "中文" else "You are a helpful image captioner."
+        system_prompt = build_system_prompt(language)
         convo = [
             {
                 "role": "system",
